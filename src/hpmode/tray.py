@@ -1,12 +1,12 @@
 import subprocess
 
 from PySide6.QtCore import QObject, Qt, QThread, QTimer, Signal, Slot
-from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPixmap
+from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
 from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
-from hpmode.backend import Backend
+from hpmode.backend import BackendProtocol
 from hpmode.flyout import Flyout
-from hpmode.mode import Mode, describe
+from hpmode.mode import UNKNOWN, Mode, describe
 
 MYHP_APP_ID: str | None = None 
 _UNSET = object()
@@ -27,14 +27,14 @@ def make_icon(mode: Mode) -> QIcon:
 class Poller(QObject):
     result = Signal(object)
     
-    def __init__(self, backend: Backend, interval_ms: int) -> None:
+    def __init__(self, backend: BackendProtocol, interval_ms: int) -> None:
         super().__init__()
         self._backend = backend
         self._interval_ms = interval_ms
+        self._opened = False
         
     @Slot()
     def begin(self) -> None:
-        self._backend.open()
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._poll)
         self._timer.start(self._interval_ms)
@@ -43,15 +43,26 @@ class Poller(QObject):
     @Slot()
     def _poll(self) -> None:
         try:
+            if not self._opened:
+                self._backend.open()
+                self._opened = True
             value = self._backend.read_mode()
-        except Exception as e:
+        except Exception as e:  # noqa: BLE001 - backend/COM errors vary by device and driver
             print(f"Error reading mode: {e}")
-            value = None
-        self.result.emit(value)
+            self.result.emit((None, str(e)))
+            return
+        self.result.emit((value, None))
+
+    @Slot()
+    def close(self) -> None:
+        if hasattr(self, "_timer"):
+            self._timer.stop()
+        self._backend.close()
+        self._opened = False
 
 
 class TrayController(QObject):
-    def __init__(self, backend: Backend, interval_ms: int = 5000 ) -> None:
+    def __init__(self, backend: BackendProtocol, interval_ms: int = 5000 ) -> None:
         super().__init__()
         if not QSystemTrayIcon.isSystemTrayAvailable():
             raise RuntimeError("System tray is not available on this device.")
@@ -74,7 +85,7 @@ class TrayController(QObject):
         self._tray.setToolTip("HP Mode")
         self._tray.activated.connect(self._on_activated)
         
-        self._on_result(None)
+        self._on_result((None, None))
         self._tray.show()
         
         # Polling thread
@@ -83,19 +94,32 @@ class TrayController(QObject):
         self._poller.moveToThread(self._thread)
         self._thread.started.connect(self._poller.begin)
         self._poller.result.connect(self._on_result) # main thread delivery
+        self._thread.finished.connect(self._poller.close)
         
         self._thread.start()
     
     @Slot(object)
-    def _on_result(self, value: object) -> None:
-        if value == self._current:
+    def _on_result(self, result: tuple[int | None, str | None]) -> None:
+        value, error = result
+        state = (value, error)
+        if state == self._current:
             # No need to redraw
             return
-        self._current = value
+        self._current = state
         mode = describe(value) if isinstance(value, int) else describe(None)
-        print(f"Current mode: {mode.name}")
+        mode_name = (
+            f"{mode.name} ({value})"
+            if mode is UNKNOWN and isinstance(value, int)
+            else mode.name
+        )
+        print(f"Current mode: {mode_name}")
+        self._status_action.setText(
+            f"{mode_name}: {error}" if error else f"Current mode: {mode_name}"
+        )
         self._tray.setIcon(make_icon(mode))
-        self._tray.setToolTip(f"HP Mode: {mode.name}")
+        self._tray.setToolTip(
+            f"HP Mode: {mode_name}" if not error else f"HP Mode: unavailable ({error})"
+        )
         self._flyout.set_mode(mode)
     
     def _on_activated(self, reason:QSystemTrayIcon.ActivationReason) -> None:
