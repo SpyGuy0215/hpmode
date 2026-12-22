@@ -1,10 +1,9 @@
 from typing import Iterable, Protocol
-import argparse
-import ctypes
-import subprocess
-import sys
+import os
+import winreg
 import time
 from dataclasses import dataclass
+from pathlib import Path
 
 SIGNATURE = (0x53, 0x45, 0x43, 0x55)    # Signature for the command packet
 CMD_READ = 1
@@ -31,9 +30,10 @@ class BackendProtocol(Protocol):
     def close(self) -> None: ...
     def read_mode(self) -> int | None: ...
     def write_mode(self, value: int, *, force: bool = False) -> None: ...
+    def find_hp_app_id(self) -> Path | None: ...
 
 def _is_access_denied(exc: Exception) -> bool:
-    """True if a pwin32COM error is WMI Access Denied"""
+    """True if a pywin32 COM error is WMI Access Denied"""
     info = getattr(exc, "excepinfo", None)
     return bool(info) and len(info) > 5 and info[5] == WBEM_E_ACCESS_DENIED
 
@@ -98,6 +98,69 @@ class Backend:
         """Forget WMI objects so that next call reconnects. Facilitates recovery after sleep/resume cycle."""
         self._svc = None
         self._inst = None
+    
+    def find_hp_app_id(self) -> Path | None:
+        """Finds and returns Windows ID of the HP app on device"""
+        candidate_paths: list[Path] = []
+        
+        program_files = [
+            os.environ.get("ProgramFiles", r"C:\Program Files"),
+            os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)"),
+            os.environ.get("LOCALAPPDATA", "")
+        ]
+        relative_exes = [
+            r"HP\HP Command Ecenter\HPCommandCenter.exe",
+            r"HP\OMEN Gaming Hub\OmenCommandCenterBackground.exe",
+            r"Packages\AD2F1837.HPJumpStarts_v10x8vjag6ke6\LocalState\..."
+        ]
+        
+        for base in program_files:
+            if not base:
+                continue
+            for rel in relative_exes[:3]:
+                candidate_paths.append(Path(base) / rel)
+        
+        reg_roots = [
+            (winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths"),
+            (winreg.HKEY_CURRENT_USER, r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths")
+        ]
+        app_names = (
+            "HPCommandCenter.exe", 
+            "OmenCommandCenter.exe", 
+        )
+        
+        for root, base_key in reg_roots:
+            for exe_name in app_names:
+                try:
+                    with winreg.OpenKey(root, f"{base_key}\\{exe_name}") as key:
+                        val, _ = winreg.QueryValueEx(key, None)
+                        if val:
+                            candidate_paths.append(Path(val.strip('"')))
+                except OSError:
+                    continue
+        
+        for path in candidate_paths:
+            if path.is_file():
+                return path
+            
+        windows_apps = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "WindowsApps"
+        package_prefixes = (
+            "AD2F1837.HPCommandCenter",
+            "AD2F1837.OMENCommandCenter",
+        )
+        try:
+            if windows_apps.exists():
+                for pkg_dir in windows_apps.iterdir():
+                    if not pkg_dir.is_dir() or not pkg_dir.name.startswith(package_prefixes):
+                        continue
+                    for exe in pkg_dir.glob("*.exe"):
+                        name_lower = exe.name.lower()
+                        if any(k in name_lower for k in ("commandcenter", "omen", "hpapp", "support")):
+                            return exe
+        except PermissionError:
+            pass
+            
+        return None
     
     def _set_bytes(self, obj, name: str, values) -> None:
         """Set a byte-array property (Sign, hpqBData) on a WMI object."""

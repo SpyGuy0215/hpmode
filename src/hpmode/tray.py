@@ -18,6 +18,7 @@ from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 from hpmode.backend import BackendProtocol
 from hpmode.mode import MODES, UNKNOWN, Mode, describe
+from hpmode.startup import is_startup_enabled, set_startup_enabled
 
 MYHP_APP_ID: str | None = None 
 _UNSET = object()
@@ -196,6 +197,8 @@ class TrayController(QObject):
         self.backend = backend
         self.interval_ms = interval_ms
         self._current: object = _UNSET
+        MYHP_APP_ID = self.backend.find_hp_app_id()
+        print(MYHP_APP_ID)
         
         # Tray icon and right click menu
         self._tray = QSystemTrayIcon()
@@ -220,6 +223,16 @@ class TrayController(QObject):
         open_action = self._menu.addAction("Open HP App")
         open_action.setEnabled(MYHP_APP_ID is not None)
         open_action.triggered.connect(lambda: self.open_myhp())
+        self._menu.addSeparator()
+        self._startup_action = self._menu.addAction("Open on system start")
+        self._startup_action.setCheckable(True)
+        try:
+            self._startup_action.setChecked(is_startup_enabled())
+        except OSError as exc:
+            self._startup_action.setEnabled(False)
+            self._startup_action.setToolTip(f"Could not read startup setting: {exc}")
+            print(f"Could not read startup setting: {exc}")
+        self._startup_action.toggled.connect(self._set_startup_enabled)
         self._menu.addAction("Exit").triggered.connect(lambda: QApplication.quit())
         self._tray.setContextMenu(self._menu)
         self._tray.setToolTip("HP Mode")
@@ -269,6 +282,17 @@ class TrayController(QObject):
     def _request_mode(self, value: int) -> None:
         self._status_action.setText(f"Setting mode: {MODES[value].name}...")
         self.write_requested.emit(value)
+
+    def _set_startup_enabled(self, enabled: bool) -> None:
+        try:
+            set_startup_enabled(enabled)
+        except OSError as exc:
+            self._startup_action.setChecked(not enabled)
+            self._status_action.setText(f"Could not update startup setting: {exc}")
+            print(f"Could not update startup setting: {exc}")
+        else:
+            state = "enabled" if enabled else "disabled"
+            self._status_action.setText(f"Open on system start {state}")
 
     @Slot(object)
     def _on_write_result(self, result: tuple[int, str | None]) -> None:
