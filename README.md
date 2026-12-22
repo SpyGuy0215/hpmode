@@ -1,6 +1,20 @@
 # HP Mode
 HP mode provides an easy way to change the power mode of supported HP laptops, bypassing the HP app and operating primarily through a tray application. 
 
+## Installation and Usage
+
+### Release Executable (Preferred)
+Download the latest release from the GitHub page. Then, run the executable as Administrator. This is necessary to have access to WMI and low-level functionality. 
+
+The tray tool may automatically go to the overflow menu in the Windows tray bar, although it can be dragged out and pinned next to the WiFi symbol. To have the application run on startup, click the tray icon to go into the menu, and select the option "Open on system start". 
+
+To change the mode of the device, click the tray tool to open the menu, and click the preferred mode. 
+
+### Compile it Yourself
+Download the repostory, install the dependencies, then run this command from root:
+`uv run pyinstaller --noconfirm --clean --onefile --windowed --name hpmode --paths src --exclude-module tests --exclude-module hpmode.testing .\src\hpmode\__main__.py`
+That will produce an executable, which you must then run as administrator.
+
 ## Supported Devices
 The devices listed below are currently tested devices. The software may work on other HP devices, although it runs the risk of improper memory access. Use at your own risk. 
 
@@ -8,7 +22,8 @@ The devices listed below are currently tested devices. The software may work on 
 |--------------------|--------      |-------|
 | HP Spectre x360 16  (aa0xxx) |   F.15       |Author's device  |
 
-If you have or are willing to test the software on more devices, please let me know to update the compatibility list. 
+If you have or are willing to test the software on more devices, please let me know in order to update the compatibility list and debug 
+potential issues or quirks. 
 
 ## How It Works
 At its core, the HP app works by editing certain memory addresses that then trigger a change in the system behavior, likely handled by the firmware and BIOS. HP Mode mimics this behavior, tapping into the same memory addresses and values to perform the same function of the HP app. 
