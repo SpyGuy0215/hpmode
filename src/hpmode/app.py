@@ -1,8 +1,14 @@
-import os, sys, tempfile
+import os
+import sys
+import tempfile
+
 from PySide6.QtCore import QLockFile
 from PySide6.QtWidgets import QApplication
+
 from hpmode.backend import Backend
+from hpmode.mode import MODES
 from hpmode.tray import TrayController
+
 
 def main() -> int:
     print("Hello from hpmode!")
@@ -15,7 +21,7 @@ def main() -> int:
         print("Another instance of hpmode is already running.")
         return 0
     
-    backend = Backend()
+    backend = Backend(writeable_modes=MODES)
     tray = TrayController(backend)
     
     return app.exec()

@@ -1,4 +1,4 @@
-from typing import Protocol
+from typing import Iterable, Protocol
 import argparse
 import ctypes
 import subprocess
@@ -30,6 +30,7 @@ class BackendProtocol(Protocol):
     def open(self) -> None: ...
     def close(self) -> None: ...
     def read_mode(self) -> int | None: ...
+    def write_mode(self, value: int, *, force: bool = False) -> None: ...
 
 def _is_access_denied(exc: Exception) -> bool:
     """True if a pwin32COM error is WMI Access Denied"""
@@ -39,10 +40,17 @@ def _is_access_denied(exc: Exception) -> bool:
 class Backend:
     """Backend for reading the current thermal profile from the BIOS via WMI."""
     
-    def __init__(self, variant_arrays: bool = False) -> None:
+    def __init__(self, variant_arrays: bool = False, 
+                 writeable_modes: Iterable[int] = (),
+                 verify_timeout: float = 1.5) -> None:
         # If sending byte arraysd fails with a 'type mismatch' error, construct
         # backend (variant_arrays=True) to send arrays of integers instead of bytes.
         self._variant_arrays = variant_arrays
+        # The only mode numbers that write_mode() will ever send. Empty (default)
+        # means that backend is read-only. Pass numbers from mode table
+        self._writeable_modes = set(writeable_modes)
+        # After a write, how long to wait for firmware to report new mode
+        self._verify_timeout = verify_timeout
         self._com_ready = False     # Flag to indicate COM initialization
         self._svc = None            # connection to root\wmi namespace
         self._inst = None           # hpqBIntM object instance
@@ -86,6 +94,11 @@ class Backend:
             pythoncom.CoUninitialize()
             self._com_ready = False
     
+    def _drop_connection(self) -> None:
+        """Forget WMI objects so that next call reconnects. Facilitates recovery after sleep/resume cycle."""
+        self._svc = None
+        self._inst = None
+    
     def _set_bytes(self, obj, name: str, values) -> None:
         """Set a byte-array property (Sign, hpqBData) on a WMI object."""
         prop = obj.Properties_(name)
@@ -97,57 +110,120 @@ class Backend:
         else:
             prop.Value = bytes(values)
         
-    def _read_raw(self, size: int) -> Reading:
+    def _call(self, method: str, command: int, payload: bytes, size: int) -> Reading:
         """Make one call to the BIOS and return the raw answer
         
-        Call shape: OutData = hpqBIOSInt4(InData)
-        'Int4' means answer is a 4-byte block
+        method      which WMI method to use. Number in the name is how many bytes of 
+                    data the BIOS sends back: 'hpqBIOSInt4' returns 4 bytes (reads), 
+                    'hpqBIOSInt0' = none writes only status codes
+        command     CMD_READ or CMD_WRITE
+        payload     sent data (padded with zeroes to the 128 bytes of a full packet)
+        size        how many of the bytes are information (not padding)
         """
+        
+        if self._svc is None:
+            raise Exception("SVC not defined")
+        if self._inst is None:
+            raise Exception("Instance not defined")
+        
         # Get method's parameter bag and fill InData
-        method = self._svc.Get("hpqBIntM").Methods_("hpqBIOSInt4")
-        params = method.InParameters.SpawnInstance_()
+        met = self._svc.Get("hpqBIntM").Methods_(method)
+        params = met.InParameters.SpawnInstance_()
         
         # InData is an object (class hpqBDataIn), request packet
         packet = self._svc.Get("hpqBDataIn").SpawnInstance_()
         self._set_bytes(packet, "Sign", SIGNATURE)
-        packet.Properties_("Command").Value = CMD_READ
+        packet.Properties_("Command").Value = command
         packet.Properties_("CommandType").Value = CMD_TYPE_THERMAL
         packet.Properties_("Size").Value = size
-        self._set_bytes(packet, "hpqBData", [0] * 128)  # 128 zero bytes of payload
+        self._set_bytes(packet, "hpqBData", payload.ljust(128, b"\x00"))  # 128 zero bytes of payload
         params.Properties_("InData").Value = packet
         
         # Call method ib hpqBIntM instance, BIOS fills in OutData
-        result = self._inst.ExecMethod_("hpqBIOSInt4", params)
+        result = self._inst.ExecMethod_(method, params)
         
         
         # Unpack answer (status code, data bytes)
         out = result.Properties_("OutData").Value
-        code = int(out.properties_("rwReturnCode").Value)
-        data = bytes(out.properties_("Data").Value or ())
+        code = int(out.Properties_("rwReturnCode").Value)
+        try:
+            data = bytes(out.Properties_("Data").Value or ())
+        except Exception:
+            data = b""      # hpqBIOSInt0's answer has no Data property
         return Reading(code, data)
         
         
-    def read_mode(self) -> int | None:
-        """Return the current mode number, or None if the read failed."""
+    def read_state(self) -> bytes:
+        """Return the 4-byte answer (mode byte + other 3 bytes)
+        
+        Full 4 bytes are required by the write path, which must send back those 3 bytes
+        unchanged. Raises if BIOS refuses. Does not amend connection on failure. 
+        """
         if self._inst is None:
             self._connect()
         
         try:
             last_problem = "no attempt made"
             for size in (0, 4):
-                reading = self._read_raw(size)
-                if reading.code == 0 and reading.data:
-                    return reading.data[0]
+                reading = self._call("hpqBIOSInt4", CMD_READ, b"", size)
+                if reading.code == 0 and len(reading.data) >= 4:
+                    return reading.data[:4]
                 last_problem = (
                     f"return code {reading.code} ({RETURN_CODES.get(reading.code, 'unknown')}), "
                     f"{len(reading.data)} data bytes, input size {size}"
                 )
             raise RuntimeError(f"BIOS refused read: {last_problem}")
         except Exception:
-            self._svc = None
-            self._inst = None
+            self._drop_connection()
             raise 
+    
+    def read_mode(self) -> int | None:
+        """Return the current mode number. Raises if read fails."""
+        try:
+            return self.read_state()[0]
+        except Exception:
+            self._drop_connection()
+            raise
+    
+    def write_mode(self, value: int, *, force: bool = False) -> None:
+        """Ask firmware to switch to mode `value`, then check for succesful completion.
+        """
+        if value not in self._writeable_modes:
+            raise PermissionError(
+                f"Mode {value} is not enabled for writing "
+                f"(writeable modes: {sorted(self._writeable_modes) or 'none - backend is read only'})"
+            )
+        try:
+            before = self.read_state()
+            if before[0] == value and not force:
+                return  # don't force change for same value
 
+            payload = bytes([value]) + before[1:]   # change only byte 0
+            reading = self._call("hpqBIOSInt0", CMD_WRITE, payload, 128)
+            if reading.code != 0:
+                raise RuntimeError(
+                    f"BIOS refused the write: return code {reading.code} "
+                    f"({RETURN_CODES.get(reading.code, 'unknown')})"
+                )
+
+            deadline = time.monotonic() + self._verify_timeout
+            while True:
+                after = self.read_state()
+                if after[0] == value:
+                    return
+                if time.monotonic() >= deadline:
+                    break
+                time.sleep(0.25)
+            
+            self._call("hpqBIOSInt0", CMD_WRITE, before, 128)
+            raise RuntimeError(f"Write was accepted but mode is still {after[0]} "
+                               f"Restored the original {before[0]}"
+                               )
+        except Exception:
+            self._drop_connection()
+            raise
+        
+        
 class FakeBackend:
     """Fake backend for testing, returns a rotating mode number."""
     

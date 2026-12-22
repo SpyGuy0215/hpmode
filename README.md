@@ -17,5 +17,7 @@ The benefit of this is that it can constantly run a lightweight tray icon and ap
 
 The one big issue is that directly editing memory addresses handled by low-level systems on a device can be dangerous. BIOS/firmware changes, or even Windows-level updates, can edit this behavior and potentially lead to unintended consequences when using HP Mode.
 
+### Technical Details
+
 ## Disclaimer
 This app is not officially endorsed or supported by HP. Any issues or damage caused by this app to your device may void your warranty. For issues related to HP Mode, first create a GitHub issue in this repository - refrain from contacting HP support. 
