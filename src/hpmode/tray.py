@@ -1,4 +1,6 @@
 import subprocess
+from ctypes import Structure, byref, wintypes
+from ctypes import windll
 
 from PySide6.QtCore import QObject, QPoint, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtGui import (
@@ -19,9 +21,33 @@ from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 from hpmode.backend import BackendProtocol
 from hpmode.mode import MODES, UNKNOWN, Mode, describe
 from hpmode.startup import is_startup_enabled, set_startup_enabled
+import winreg
 
-MYHP_APP_ID: str | None = None 
+MYHP_APP_ID: str | None = None
 _UNSET = object()
+REG_KEY = r"Software\hpmode"
+
+
+class SYSTEM_POWER_STATUS(Structure):
+    _fields_ = [
+        ("ACLineStatus", wintypes.BYTE),
+        ("BatteryFlag", wintypes.BYTE),
+        ("BatteryLifePercent", wintypes.BYTE),
+        ("SystemStatusFlag", wintypes.BYTE),
+        ("BatteryLifeTime", wintypes.DWORD),
+        ("BatteryFullLifeTime", wintypes.DWORD),
+    ]
+
+
+def read_ac_power() -> bool | None:
+    status = SYSTEM_POWER_STATUS()
+    if not windll.kernel32.GetSystemPowerStatus(byref(status)):
+        return None
+    if status.ACLineStatus == 0:
+        return False
+    if status.ACLineStatus == 1:
+        return True
+    return None
 
 
 def make_icon(mode: Mode) -> QIcon:
@@ -125,7 +151,9 @@ def make_icon(mode: Mode) -> QIcon:
         if mode.name == "Unavailable":
             p.drawRoundedRect(17, 29, 30, 6, 3, 3)
         else:
-            p.setPen(QPen(foreground, 5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            p.setPen(
+                QPen(foreground, 5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap)
+            )
             font = QFont(p.font())
             font.setPixelSize(42)
             font.setBold(True)
@@ -135,23 +163,25 @@ def make_icon(mode: Mode) -> QIcon:
     p.end()
     return QIcon(pixmap)
 
+
 class Poller(QObject):
     result = Signal(object)
+    battery_result = Signal(object)
     write_result = Signal(object)
-    
+
     def __init__(self, backend: BackendProtocol, interval_ms: int) -> None:
         super().__init__()
         self._backend = backend
         self._interval_ms = interval_ms
         self._opened = False
-        
+
     @Slot()
     def begin(self) -> None:
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._poll)
         self._timer.start(self._interval_ms)
         self._poll()  # initial poll
-    
+
     @Slot()
     def _poll(self) -> None:
         try:
@@ -159,11 +189,13 @@ class Poller(QObject):
                 self._backend.open()
                 self._opened = True
             value = self._backend.read_mode()
+            ac_power = read_ac_power()
         except Exception as e:  # noqa: BLE001 - backend/COM errors vary by device and driver
             print(f"Error reading mode: {e}")
             self.result.emit((None, str(e)))
             return
         self.result.emit((value, None))
+        self.battery_result.emit(ac_power)
 
     @Slot(int)
     def write_mode(self, value: int) -> None:
@@ -190,16 +222,17 @@ class Poller(QObject):
 class TrayController(QObject):
     write_requested = Signal(int)
 
-    def __init__(self, backend: BackendProtocol, interval_ms: int = 5000 ) -> None:
+    def __init__(self, backend: BackendProtocol, interval_ms: int = 5000) -> None:
         super().__init__()
         if not QSystemTrayIcon.isSystemTrayAvailable():
             raise RuntimeError("System tray is not available on this device.")
         self.backend = backend
         self.interval_ms = interval_ms
         self._current: object = _UNSET
+        self._battery_ac_power: bool | None = None
         MYHP_APP_ID = self.backend.find_hp_app_id()
         print(MYHP_APP_ID)
-        
+
         # Tray icon and right click menu
         self._tray = QSystemTrayIcon()
         self._menu = QMenu()
@@ -233,26 +266,83 @@ class TrayController(QObject):
             self._startup_action.setToolTip(f"Could not read startup setting: {exc}")
             print(f"Could not read startup setting: {exc}")
         self._startup_action.toggled.connect(self._set_startup_enabled)
+
+        # Power options menu
+        self._power_menu = self._menu.addMenu("Power options")
+        self._power_switch_enabled_action = self._power_menu.addAction(
+            "Battery switching"
+        )
+        self._power_switch_enabled_action.setCheckable(True)
+        self._power_switch_enabled_action.toggled.connect(self._set_battery_switching)
+        power_switching_enabled = bool(
+            self._load_setting("battery_switching", default=False)
+        )
+        self._power_menu.addSeparator()
+        self._battery_power_menu = self._power_menu.addMenu("On Battery")
+        self._battery_power_menu.setEnabled(power_switching_enabled)
+        self._battery_power_menu_action_group = QActionGroup(self._battery_power_menu)
+        self._battery_power_menu_action_group.setExclusionPolicy(
+            QActionGroup.ExclusionPolicy.ExclusiveOptional
+        )
+        battery_mode = self._load_setting("battery_power_mode", default="")
+        for _value, mode in MODES.items():
+            action = self._battery_power_menu.addAction(mode.name)
+            action.setCheckable(True)
+            action.setChecked(mode.name == battery_mode)
+            self._battery_power_menu_action_group.addAction(action)
+            action.toggled.connect(
+                lambda checked=False, mode_name=mode.name: (
+                    self._set_battery_switching_state("Battery", mode_name)
+                    if checked
+                    else None
+                )
+            )
+        self._plugged_in_power_menu = self._power_menu.addMenu("Plugged In")
+        self._plugged_in_power_menu.setEnabled(power_switching_enabled)
+        self._plugged_in_power_menu_action_group = QActionGroup(
+            self._plugged_in_power_menu
+        )
+        self._plugged_in_power_menu_action_group.setExclusionPolicy(
+            QActionGroup.ExclusionPolicy.ExclusiveOptional
+        )
+        plugged_in_mode = self._load_setting("plugged_in_power_mode", default="")
+        for _value, mode in MODES.items():
+            action = self._plugged_in_power_menu.addAction(mode.name)
+            action.setCheckable(True)
+            action.setChecked(mode.name == plugged_in_mode)
+            self._plugged_in_power_menu_action_group.addAction(action)
+            action.toggled.connect(
+                lambda checked=False, mode_name=mode.name: (
+                    self._set_battery_switching_state("Charging", mode_name)
+                    if checked
+                    else None
+                )
+            )
+        self._power_switch_enabled_action.setChecked(power_switching_enabled)
+
+        # Exit button
+        self._menu.addSeparator()
         self._menu.addAction("Exit").triggered.connect(lambda: QApplication.quit())
         self._tray.setContextMenu(self._menu)
         self._tray.setToolTip("HP Mode")
         self._tray.activated.connect(self._on_activated)
-        
+
         self._on_result((None, None))
         self._tray.show()
-        
+
         # Polling thread
         self._thread = QThread()
         self._poller = Poller(self.backend, self.interval_ms)
         self._poller.moveToThread(self._thread)
         self._thread.started.connect(self._poller.begin)
-        self._poller.result.connect(self._on_result) # main thread delivery
+        self._poller.result.connect(self._on_result)  # main thread delivery
+        self._poller.battery_result.connect(self._on_battery_result)
         self.write_requested.connect(self._poller.write_mode)
         self._poller.write_result.connect(self._on_write_result)
         self._thread.finished.connect(self._poller.close)
-        
+
         self._thread.start()
-    
+
     @Slot(object)
     def _on_result(self, result: tuple[int | None, str | None]) -> None:
         value, error = result
@@ -279,6 +369,26 @@ class TrayController(QObject):
         for mode_value, action in self._mode_actions.items():
             action.setChecked(mode_value == current_value)
 
+    @Slot(object)
+    def _on_battery_result(self, ac_power: bool | None) -> None:
+        if ac_power is None:
+            return
+        if not bool(self._load_setting("battery_switching", default=False)):
+            self._battery_ac_power = ac_power
+            return
+        if ac_power == self._battery_ac_power:
+            return
+
+        self._battery_ac_power = ac_power
+        setting_name = "plugged_in_power_mode" if ac_power else "battery_power_mode"
+        mode_name = self._load_setting(setting_name, default="")
+        mode_value = next(
+            (value for value, mode in MODES.items() if mode.name == mode_name),
+            None,
+        )
+        if mode_value is not None:
+            self._request_mode(mode_value)
+
     def _request_mode(self, value: int) -> None:
         self._status_action.setText(f"Setting mode: {MODES[value].name}...")
         self.write_requested.emit(value)
@@ -293,6 +403,82 @@ class TrayController(QObject):
         else:
             state = "enabled" if enabled else "disabled"
             self._status_action.setText(f"Open on system start {state}")
+
+    def _save_setting(self, name: str, value: int | bool | str) -> None:
+        with winreg.CreateKeyEx(
+            winreg.HKEY_CURRENT_USER, REG_KEY, reserved=0, access=winreg.KEY_WRITE
+        ) as key:
+            if isinstance(value, bool):
+                winreg.SetValueEx(key, name, 0, winreg.REG_DWORD, int(value))
+            elif isinstance(value, int):
+                winreg.SetValueEx(key, name, 0, winreg.REG_DWORD, value)
+            elif isinstance(value, str):
+                winreg.SetValueEx(key, name, 0, winreg.REG_SZ, value)
+            else:
+                raise TypeError(
+                    f"Value {value} is not a supported registry entry type."
+                )
+
+    def _load_setting(self, name: str, default=None):
+        try:
+            with winreg.OpenKeyEx(
+                winreg.HKEY_CURRENT_USER, REG_KEY, reserved=0, access=winreg.KEY_READ
+            ) as key:
+                value, reg_type = winreg.QueryValueEx(key, name)
+        except FileNotFoundError:
+            return default
+        except OSError as exc:
+            print(f"Could not read setting {name}: {exc}")
+            return default
+
+        if reg_type == winreg.REG_DWORD and isinstance(default, bool):
+            return bool(value)
+        return value
+
+    def _set_battery_switching(self, enabled: bool) -> None:
+        """Sets the state of the battery switching setting (true, false)"""
+        try:
+            self._save_setting("battery_switching", enabled)
+        except OSError as exc:
+            self._power_switch_enabled_action.setChecked(not enabled)
+            self._status_action.setText(f"Could not update battery switching: {exc}")
+            print(f"Could not update battery switching: {exc}")
+            return
+
+        self._battery_power_menu.setEnabled(enabled)
+        self._plugged_in_power_menu.setEnabled(enabled)
+        self._status_action.setText(
+            f"Battery switching {'enabled' if enabled else 'disabled'}"
+        )
+        if enabled:
+            ac_power = read_ac_power()
+            if ac_power is not None:
+                self._battery_ac_power = None
+                self._on_battery_result(ac_power)
+
+    def _set_battery_switching_state(self, key: str, mode: str) -> None:
+        """Sets the power mode for the different charging states
+
+        key:    Battery or Charging
+        mode:   HP Power Mode
+        """
+        if not any(u.name == mode for u in MODES.values()):
+            raise ValueError(f"{mode} is not a valid mode ({MODES.values()})")
+        setting_name = {
+            "Battery": "battery_power_mode",
+            "Charging": "plugged_in_power_mode",
+        }.get(key)
+        if setting_name is None:
+            raise ValueError(f"{key} is not a valid power state")
+        try:
+            self._save_setting(setting_name, mode)
+        except OSError as exc:
+            self._status_action.setText(
+                f"Could not save {key.lower()} power mode: {exc}"
+            )
+            print(f"Could not save {key.lower()} power mode: {exc}")
+            return
+        self._status_action.setText(f"{key} mode set to {mode}")
 
     @Slot(object)
     def _on_write_result(self, result: tuple[int, str | None]) -> None:
@@ -316,7 +502,7 @@ class TrayController(QObject):
         for mode_value, action in self._mode_actions.items():
             action.setChecked(mode_value == current_value)
 
-    def _on_activated(self, reason:QSystemTrayIcon.ActivationReason) -> None:
+    def _on_activated(self, reason: QSystemTrayIcon.ActivationReason) -> None:
         if reason == QSystemTrayIcon.ActivationReason.Trigger:  # this is a left click
             if self._menu.isVisible():
                 self._menu.hide()
@@ -339,7 +525,7 @@ class TrayController(QObject):
                 x = max(area.left(), min(x, area.right() - menu_size.width() + 1))
                 y = max(area.top(), y)
             self._menu.popup(QPoint(x, y))
-    
+
     def open_myhp(self) -> None:
         if MYHP_APP_ID is None:
             return
@@ -347,10 +533,8 @@ class TrayController(QObject):
             subprocess.Popen(["start", "shell:AppsFolder\\" + MYHP_APP_ID], shell=True)
         except Exception as e:
             print(f"Failed to open HP App: {e}")
-    
+
     def shutdown(self) -> None:
         self._thread.quit()
         self._thread.wait(3000)
         self._tray.hide()
-    
-        

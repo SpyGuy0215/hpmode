@@ -10,6 +10,8 @@ The tray tool may automatically go to the overflow menu in the Windows tray bar,
 
 To change the mode of the device, click the tray tool to open the menu, and click the preferred mode. 
 
+Automatic battery switching is available under "Power options". Enable "Battery switching", then choose a mode for "On Battery" and "Plugged In". HP Mode will automatically switch modes when the AC power state changes.
+
 ### Compile it Yourself
 Download the repostory, install the dependencies, then run this command from root:
 `uv run pyinstaller --noconfirm --clean --onefile --windowed --name hpmode --paths src --exclude-module tests --exclude-module hpmode.testing .\src\hpmode\__main__.py`

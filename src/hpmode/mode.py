@@ -1,7 +1,7 @@
 from dataclasses import dataclass
 
 @dataclass(frozen=True)
-class Mode:
+class Mode:    
     name: str
     short: str
     color: str
